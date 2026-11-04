@@ -499,13 +499,20 @@
             const isSlotSuperuserLocked = userRole === 'admin' && editingEvent && editingEvent.lockedBySuperuser;
 
             // --- 2. STRUCTURE CONSTANTS ---
-            const timeSlots = ['8.00 - 9.00', '9.00 - 10.00', '10.00 - 10.30', '10.30 - 11.30', '11.30 - 12.30', '12.30 - 1.00', '1.00 - 2.00', '2.00 - 3.00', '3.00 - 4.00', '4.00 - 5.00'];
+            const baseTimeSlots = ['8.00 - 9.00', '9.00 - 10.00', '10.00 - 10.30', '10.30 - 11.30', '11.30 - 12.30', '12.30 - 1.00', '1.00 - 2.00', '2.00 - 3.00', '3.00 - 4.00', '4.00 - 5.00'];
+            // VERSI C (Jadual Waktu Kelas Gantian): slot petang 5.30 - 7.30 (Isnin - Jumaat) ditambah SELEPAS slot asal.
+            // Indeks slot asal (0 - 9) kekal sama, jadi data Versi A & B tidak terjejas.
+            const eveningTimeSlots = ['5.30 - 6.30', '6.30 - 7.30'];
+            const EVENING_START_IDX = baseTimeSlots.length; // 10
+            const timeSlots = academicCycle === 'C' ? [...baseTimeSlots, ...eveningTimeSlots] : baseTimeSlots;
             const semesters = ['T1SI', 'T1SII', 'T2SI', 'T2SII'];
             const instructorList = ["HAROLD CRISO ANAK AJIN", "MAXSION BIN BATUT", "ADELINE BONG HUI FEN", "MOHD SYAHID HARRIS ABDULLAH", "INDRAWATI BINTI AMBO", "HAZLIANA BINTI HAZALI", "HARNIYATIE BINTI MOHAMAD", "AHMAD FAIZAL BIN OTHMAN", "ISSYATUL SOFEA ABDULLAH", "JOCELYN CHAN YUNN NING", "NOOR AYUNIE BINTI MOHAMAD", "LING SIEW LING", "WONG SUK CHIE", "TERRYIE BIN EDDIE", "TERRY ANSLEM RIMPA", "MUHAMMAD IQBAL NA'IM BIN ZAMRI", "HANNA ATHIRAH BINTI AMREE", "RAJA NURUL AMIRAH BINTI RAJA ZAMRI", "NUR AMISHA ABDULLAH", "NURHIDATUN BINTI ANNUAR RIGOS", "LESAH BINTI ISMAIL LEE GIAP BENG", "MOHD ISMAIL BIN ARMAWAI", "ABANG SALMAN BIN ABANG SUHAILI", "MARRYJEN ANAK REBUT", "ABDUL AZIZ BIN AHMAD", "SYARIPAH RAMLAH BINTI TUAN AZAM", "Lain-lain"];
             const courseCodes = ["MTBT 2114", "MTIM 2013", "MTIB 2022", "MTPE 2064", "MTMM 2043", "MTMM 2053", "MTMM 2153", "MTBC 2032", "MTBC 2114", "MTGC 2074", "MTHE 2103", "MTMS 2082", "MTPC 2133", "MTPC 2122", "MTAP 2094", "MTHE 2182", "MTBT 2193", "MTPC 2203", "MTVS 2142", "MTMM 2153", "MTNF 2162", "MTAP 2172", "CCRM 2013", "GCLE 2042", "CCPS 2012", "CCEH 2022", "GCMP 2022", "GCSF 2013", "CCPS 2022", "CCEH 2012", "GCSP 2033", "Lain-lain"];
             const semesterLabels = { 'T1SI': 'Tahun 1 Semester I', 'T1SII': 'Tahun 1 Semester II', 'T2SI': 'Tahun 2 Semester I', 'T2SII': 'Tahun 2 Semester II' };
-            const days = ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat', 'Sabtu'];
-            
+            const baseDays = ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat', 'Sabtu'];
+            // Hari Ahad hanya wujud dalam Versi C (dihidupkan per minggu melalui suis "Ahad")
+            const days = academicCycle === 'C' ? [...baseDays, 'Ahad'] : baseDays;
+
             const sessionTypes = [
                 { label: 'Kuliah (L)', value: 'Kuliah', color: 'bg-blue-50 border-blue-500 text-blue-700' },
                 { label: 'Amali (P)', value: 'Amali', color: 'bg-emerald-50 border-emerald-500 text-emerald-700' },
@@ -594,8 +601,13 @@
                 if (slot === '10.00 - 10.30') return true; 
                 if (day !== 'Jumaat' && slot === '1.00 - 2.00') return true; 
                 // Rehat Jumaat dialihkan ke jam 11.30 - 2.00 petang (Indeks 4, 5, 6)
-                if (day === 'Jumaat') return [4, 5, 6].includes(slotIdx); 
+                if (day === 'Jumaat') return [4, 5, 6].includes(slotIdx);
                 return false;
+            };
+
+            // VERSI C: slot petang 5.30 - 7.30 hanya untuk Isnin - Jumaat. Pada Sabtu & Ahad slot ini ditutup (TIADA KELAS).
+            const isEveningOffSlot = (day, slotIdx) => {
+                return academicCycle === 'C' && slotIdx >= EVENING_START_IDX && (day === 'Sabtu' || day === 'Ahad');
             };
 
             const isLocked = (event) => {
@@ -867,13 +879,22 @@
             };
 
             const currentWeekHasSaturday = useMemo(() => saturdayConfigs[`${academicCycle}-${selectedWeek}`] === true, [saturdayConfigs, selectedWeek, academicCycle]);
-            const visibleDays = useMemo(() => currentWeekHasSaturday ? days : days.slice(0, 5), [currentWeekHasSaturday]);
+            // VERSI C: suis Ahad disimpan dalam dokumen saturday_configs sedia ada dengan kunci "C-<minggu>-Ahad" (tidak menyentuh kunci Versi A/B)
+            const currentWeekHasSunday = useMemo(() => academicCycle === 'C' && saturdayConfigs[`C-${selectedWeek}-Ahad`] === true, [saturdayConfigs, selectedWeek, academicCycle]);
+            const visibleDays = useMemo(() => {
+                const list = baseDays.slice(0, 5);
+                if (currentWeekHasSaturday) list.push('Sabtu');
+                if (currentWeekHasSunday) list.push('Ahad');
+                return list;
+            }, [currentWeekHasSaturday, currentWeekHasSunday]);
 
             const weekStatus = useMemo(() => {
                 let customStatus = weekStatuses[`${academicCycle}-${selectedWeek}`];
-                if (customStatus === "PEPERIKSAAN") customStatus = "PEPERIKSAAN AKHIR SEMESTER"; 
+                if (customStatus === "PEPERIKSAAN") customStatus = "PEPERIKSAAN AKHIR SEMESTER";
                 if (customStatus && customStatus !== "NORMAL") return customStatus;
                 if (customStatus === "NORMAL") return "NORMAL";
+                // VERSI C: Kumpulan kelas gantian tiada cuti pertengahan semester (kelas diteruskan), jadi tiada status lalai yang menyekat minggu
+                if (academicCycle === 'C') return "NORMAL";
 
                 if (selectedWeek === 10) return "CUTI PERTENGAHAN SEMESTER";
                 if ([21, 22, 23].includes(selectedWeek)) return "PEPERIKSAAN AKHIR SEMESTER";
@@ -885,9 +906,9 @@
                 const start = new Date(sessionStartDate);
                 start.setDate(start.getDate() + (selectedWeek - 1) * 7);
                 const end = new Date(start);
-                end.setDate(start.getDate() + (currentWeekHasSaturday ? 5 : 4));
+                end.setDate(start.getDate() + (currentWeekHasSunday ? 6 : (currentWeekHasSaturday ? 5 : 4)));
                 return `${start.toLocaleDateString('en-GB')} - ${end.toLocaleDateString('en-GB')}`;
-            }, [sessionStartDate, selectedWeek, currentWeekHasSaturday]);
+            }, [sessionStartDate, selectedWeek, currentWeekHasSaturday, currentWeekHasSunday]);
 
             const currentSessionAcademic = useMemo(() => {
                 const yr = new Date().getFullYear();
@@ -1006,6 +1027,7 @@
             const handleOpenModalInternal = (day, sem, slotIdx, event = null) => {
                 if (weekStatus !== "NORMAL") return;
                 if (isSlotBreak(day, slotIdx)) return;
+                if (isEveningOffSlot(day, slotIdx)) return;
 
                 // Halang Admin jika Minggu telah dikunci oleh Superuser
                 const isCurrentWeekLocked = weekLocks[`${academicCycle}-${selectedWeek}`];
@@ -1104,6 +1126,7 @@
                                         <div className="flex items-center gap-2 mt-1">
                                             <button onClick={() => setAcademicCycle('A')} className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${academicCycle === 'A' ? 'bg-blue-600 text-white shadow-md' : 'bg-slate-100 text-slate-400'}`}>Versi A</button>
                                             <button onClick={() => setAcademicCycle('B')} className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${academicCycle === 'B' ? 'bg-orange-600 text-white shadow-md' : 'bg-slate-100 text-slate-400'}`}>Versi B</button>
+                                            <button onClick={() => setAcademicCycle('C')} title="Versi C: Jadual Waktu Kelas Gantian (slot 5.30 - 7.30 petang, Isnin - Jumaat)" className={`px-2 py-0.5 rounded text-[9px] font-black uppercase ${academicCycle === 'C' ? 'bg-emerald-600 text-white shadow-md' : 'bg-slate-100 text-slate-400'}`}>Versi C</button>
                                             <span className="ml-2 px-2 py-0.5 bg-slate-800 text-white rounded text-[8px] font-black uppercase tracking-widest"><Icons.User /> {userRole}</span>
                                             
                                             {isTimetableLocked && (
@@ -1185,6 +1208,18 @@
                                                 setSaturdayConfigs({...saturdayConfigs, [satKey]: next});
                                                 if(window.TMP_DB) window.TMP_DB.setDoc(window.TMP_DB.doc(window.TMP_DB.db, 'artifacts', window.TMP_DB.appId, 'public', 'data', 'jadual_meta_shared', 'saturday_configs'), {...saturdayConfigs, [satKey]: next}).catch(e=>console.error(e));
                                             }} className={`w-8 h-4 rounded-full relative transition-all ${currentWeekHasSaturday ? 'bg-green-500' : 'bg-slate-300'}`}><div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${currentWeekHasSaturday ? 'left-4' : 'left-0.5'}`}></div></button>
+                                        </div>
+                                    )}
+
+                                    {/* SUIS AHAD: hanya dipaparkan dalam Versi C (Jadual Waktu Kelas Gantian) */}
+                                    {userRole !== 'viewer' && academicCycle === 'C' && (
+                                        <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 h-[34px]">
+                                            <span className="text-[9px] font-black uppercase text-slate-400">Ahad</span>
+                                            <button onClick={() => {
+                                                const sunKey = `C-${selectedWeek}-Ahad`; const next = !currentWeekHasSunday;
+                                                setSaturdayConfigs({...saturdayConfigs, [sunKey]: next});
+                                                if(window.TMP_DB) window.TMP_DB.setDoc(window.TMP_DB.doc(window.TMP_DB.db, 'artifacts', window.TMP_DB.appId, 'public', 'data', 'jadual_meta_shared', 'saturday_configs'), {...saturdayConfigs, [sunKey]: next}).catch(e=>console.error(e));
+                                            }} className={`w-8 h-4 rounded-full relative transition-all ${currentWeekHasSunday ? 'bg-green-500' : 'bg-slate-300'}`}><div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${currentWeekHasSunday ? 'left-4' : 'left-0.5'}`}></div></button>
                                         </div>
                                     )}
 
@@ -1283,6 +1318,7 @@
                                     </div>
                                     <div className="text-right pr-8">
                                         <h2 className="text-xl font-black uppercase leading-none">MINGGU {selectedWeek}</h2>
+                                        {academicCycle === 'C' && <p className="text-[10px] text-emerald-700 uppercase font-black tracking-widest mt-1">KELAS GANTIAN</p>}
                                         {weekStatus !== "NORMAL" && <p className="text-[10px] text-red-600 uppercase font-black tracking-widest mt-1">{weekStatus}</p>}
                                     </div>
                                 </div>
@@ -1292,7 +1328,7 @@
                         {/* Pengaktifan skrol native pelayar web sahaja */}
                         <div ref={tableContainerRef} className="freeze-container table-to-scroll">
                             <div>
-                                <table className="w-full border-collapse table-fixed min-w-[1500px] print:min-w-full text-black">
+                                <table className={`w-full border-collapse table-fixed ${academicCycle === 'C' ? 'min-w-[1800px]' : 'min-w-[1500px]'} print:min-w-full text-black`}>
                                     <colgroup>
                                         <col style={{ width: '8%' }} />  {/* Hari / Tarikh */}
                                         <col style={{ width: '4%' }} />  {/* Sem */}
@@ -1306,6 +1342,8 @@
                                         <col style={{ width: '11%' }} /> {/* 2.00 - 3.00 */}
                                         <col style={{ width: '11%' }} /> {/* 3.00 - 4.00 */}
                                         <col style={{ width: '11%' }} /> {/* 4.00 - 5.00 */}
+                                        {academicCycle === 'C' && <col style={{ width: '11%' }} />} {/* 5.30 - 6.30 (Versi C) */}
+                                        {academicCycle === 'C' && <col style={{ width: '11%' }} />} {/* 6.30 - 7.30 (Versi C) */}
                                     </colgroup>
                                     <thead>
                                         <tr className="bg-slate-50 border-b-2 border-black text-[12px] font-black uppercase">
@@ -1326,7 +1364,7 @@
                                                         {sIdx === 0 && (
                                                             <td rowSpan={vSems.length} className="p-4 bg-white border border-black text-center align-middle font-sans">
                                                                 <div className="font-black uppercase text-xs">{day}</div>
-                                                                <div className="text-[10px] font-black text-blue-700 bg-blue-50 px-2 py-1 rounded inline-block mt-1">{getDisplayDateForDay(dIdx)}</div>
+                                                                <div className="text-[10px] font-black text-blue-700 bg-blue-50 px-2 py-1 rounded inline-block mt-1">{getDisplayDateForDay(days.indexOf(day))}</div>
                                                             </td>
                                                         )}
                                                         <td className="p-2 bg-white text-center font-black text-[11px] border border-black">{sem}</td>
@@ -1338,6 +1376,12 @@
                                                             
                                                             if (isHoliday) {
                                                                 if (sIdx === 0) return (<td key={slotIdx} rowSpan={vSems.length} className="bg-rose-50/60 border border-black p-2 text-center align-middle"> <span className="text-[10px] font-black uppercase vertical-text tracking-[0.4em] text-rose-500 opacity-80">CUTI (HKA / CT)</span> </td>);
+                                                                return null;
+                                                            }
+
+                                                            // VERSI C: Sabtu & Ahad tiada kelas pada slot petang 5.30 - 7.30
+                                                            if (isEveningOffSlot(day, slotIdx)) {
+                                                                if (slotIdx === EVENING_START_IDX && sIdx === 0) return (<td key={slotIdx} colSpan={eveningTimeSlots.length} rowSpan={vSems.length} className="bg-slate-100 border border-black text-center align-middle"> <span className="text-[10px] font-black uppercase tracking-[0.3em] opacity-30">TIADA KELAS</span> </td>);
                                                                 return null;
                                                             }
 
@@ -1387,6 +1431,8 @@
                                                                     if (nextSlot === '10.00 - 10.30') isNextBreak = true;
                                                                     else if (day === 'Jumaat' && [4, 5, 6].includes(nextSlotIdx)) isNextBreak = true;
                                                                     else if (day !== 'Jumaat' && nextSlot === '1.00 - 2.00') isNextBreak = true;
+                                                                    // VERSI C: slot tidak boleh merentas 5.00 - 5.30 (antara 4.00 - 5.00 dan 5.30 - 6.30)
+                                                                    else if (academicCycle === 'C' && nextSlotIdx === EVENING_START_IDX) isNextBreak = true;
 
                                                                     if(nextSlotIdx < timeSlots.length && !isNextBreak) { 
                                                                         colSpan++; skips.push(nextSlotIdx); 
