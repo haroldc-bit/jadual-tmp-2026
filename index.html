@@ -507,8 +507,13 @@
             const timeSlots = academicCycle === 'C' ? [...baseTimeSlots, ...eveningTimeSlots] : baseTimeSlots;
             const semesters = ['T1SI', 'T1SII', 'T2SI', 'T2SII'];
             const instructorList = ["HAROLD CRISO ANAK AJIN", "MAXSION BIN BATUT", "ADELINE BONG HUI FEN", "MOHD SYAHID HARRIS ABDULLAH", "INDRAWATI BINTI AMBO", "HAZLIANA BINTI HAZALI", "HARNIYATIE BINTI MOHAMAD", "AHMAD FAIZAL BIN OTHMAN", "ISSYATUL SOFEA ABDULLAH", "JOCELYN CHAN YUNN NING", "NOOR AYUNIE BINTI MOHAMAD", "LING SIEW LING", "WONG SUK CHIE", "TERRYIE BIN EDDIE", "TERRY ANSLEM RIMPA", "MUHAMMAD IQBAL NA'IM BIN ZAMRI", "HANNA ATHIRAH BINTI AMREE", "RAJA NURUL AMIRAH BINTI RAJA ZAMRI", "NUR AMISHA ABDULLAH", "NURHIDATUN BINTI ANNUAR RIGOS", "LESAH BINTI ISMAIL LEE GIAP BENG", "MOHD ISMAIL BIN ARMAWAI", "ABANG SALMAN BIN ABANG SUHAILI", "MARRYJEN ANAK REBUT", "ABDUL AZIZ BIN AHMAD", "SYARIPAH RAMLAH BINTI TUAN AZAM", "Lain-lain"];
-            const courseCodes = ["MTBT 2114", "MTIM 2013", "MTIB 2022", "MTPE 2064", "MTMM 2043", "MTMM 2053", "MTMM 2153", "MTBC 2032", "MTBC 2114", "MTGC 2074", "MTHE 2103", "MTMS 2082", "MTPC 2133", "MTPC 2122", "MTAP 2094", "MTHE 2182", "MTBT 2193", "MTPC 2203", "MTVS 2142", "MTMM 2153", "MTNF 2162", "MTAP 2172", "CCRM 2013", "GCLE 2042", "CCPS 2012", "CCEH 2022", "GCMP 2022", "GCSF 2013", "CCPS 2022", "CCEH 2012", "GCSP 2033", "Lain-lain"];
-            const semesterLabels = { 'T1SI': 'Tahun 1 Semester I', 'T1SII': 'Tahun 1 Semester II', 'T2SI': 'Tahun 2 Semester I', 'T2SII': 'Tahun 2 Semester II' };
+            const courseCodes = ["MTBT 2114", "MTIM 2013", "MTIB 2022", "MTPE 2064", "MTMM 2043", "MTMM 2053", "MTMM 2153", "MTBC 2032", "MTBC 2114", "MTGC 2074", "MTHE 2103", "MTMS 2082", "MTPC 2133", "MTPC 2122", "MTAP 2094", "MTHE 2182", "MTBT 2193", "MTPC 2203", "MTVS 2142", "MTMM 2153", "MTNF 2162", "MTAP 2172", "CCRM 2013", "GCLE 2042", "CCPS 2012", "CCEH 2022", "GCMP 2022", "GCSF 2013", "CCPS 2022", "CCEH 2012", "GCSP 2033", "MTCP 2214", "MTCP 2224", "MTCP 2234", "MTCP 2244", "Lain-lain"];
+            const semesterLabels = { 'T1SI': 'Tahun 1 Semester I', 'T1SII': 'Tahun 1 Semester II', 'T2SI': 'Tahun 2 Semester I', 'T2SII': 'Tahun 2 Semester II', 'T3SI': 'Tahun 3 Semester I', 'T3SII': 'Tahun 3 Semester II' };
+            // MINGGU 20 SAHAJA (semua versi A, B & C): baris tambahan T3SI dan T3SII dipaparkan selepas T2SII.
+            // Senarai 'semesters' asal tidak diubah; minggu lain kekal 4 baris semester.
+            const EXTRA_SEMESTER_WEEK = 20;
+            const extraWeekSemesters = ['T3SI', 'T3SII'];
+            const activeSemesters = selectedWeek === EXTRA_SEMESTER_WEEK ? [...semesters, ...extraWeekSemesters] : semesters;
             const baseDays = ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat', 'Sabtu'];
             // Hari Ahad hanya wujud dalam Versi C (dihidupkan per minggu melalui suis "Ahad")
             const days = academicCycle === 'C' ? [...baseDays, 'Ahad'] : baseDays;
@@ -937,6 +942,14 @@
                 }
             }, [filterSemester]);
 
+            // Jika pengguna keluar dari Minggu 20 semasa T3SI / T3SII dipilih, kembalikan pilihan kepada nilai lalai
+            useEffect(() => {
+                if (selectedWeek !== EXTRA_SEMESTER_WEEK) {
+                    if (extraWeekSemesters.includes(filterSemester)) setFilterSemester('SEMUA');
+                    if (extraWeekSemesters.includes(footerSemActive)) setFooterSemActive('T1SI');
+                }
+            }, [selectedWeek]);
+
             useEffect(() => {
                 setTempPreparedName(footerData[`preparedName_${footerSemActive}`] || '');
                 setTempPreparedDate(footerData[`preparedDate_${footerSemActive}`] || '');
@@ -1307,7 +1320,7 @@
                                             <span className="font-black text-[12px] uppercase">SEMESTER:</span>
                                             <select value={filterSemester} onChange={e => setFilterSemester(e.target.value)} className="font-bold text-[12px] uppercase text-black bg-slate-100 px-2 py-0.5 rounded no-print outline-none cursor-pointer border border-slate-200">
                                                 <option value="SEMUA">Sm Semester</option>
-                                                {semesters.map(s => <option key={s} value={s}>{semesterLabels[s]}</option>)}
+                                                {activeSemesters.map(s => <option key={s} value={s}>{semesterLabels[s]}</option>)}
                                             </select>
                                             <span className="hidden print:inline font-bold text-[12px] uppercase">{filterSemester === 'SEMUA' ? 'Semua' : semesterLabels[filterSemester]}</span>
                                         </div>
@@ -1356,7 +1369,7 @@
                                     </thead>
                                     <tbody>
                                         {visibleDays.map((day, dIdx) => {
-                                            const vSems = filterSemester === 'SEMUA' ? semesters : [filterSemester];
+                                            const vSems = filterSemester === 'SEMUA' ? activeSemesters : [filterSemester];
                                             return vSems.map((sem, sIdx) => {
                                                 const skips = [];
                                                 return (
@@ -1543,7 +1556,7 @@
                                                     onChange={e => setFooterSemActive(e.target.value)}
                                                     className="bg-white border text-[10px] font-bold p-1 rounded outline-none text-black cursor-pointer"
                                                 >
-                                                    {semesters.map(s => <option key={s} value={s}>{semesterLabels[s]}</option>)}
+                                                    {activeSemesters.map(s => <option key={s} value={s}>{semesterLabels[s]}</option>)}
                                                 </select>
                                             </div>
                                         )}
