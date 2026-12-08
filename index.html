@@ -508,7 +508,7 @@
         const isActivity = (ev) => ACTIVITY_TYPES.includes(ev.type) || (ev.type !== 'IL' && String(ev.courseCode || '').toUpperCase() === 'LAIN-LAIN');
 
         // Slot sesi baharu: kod kursus & jenis sesi sahaja. Pengajar, tajuk, bench tutor, bilangan dan tempahan IL dikosongkan.
-        const makeFreshSlot = (item, cycle, sessionKey, week) => ({
+        const makeFreshSlot = (item, cycle, sessionKey, week, copySource) => ({
             id: Math.random().toString(36).substr(2, 9),
             day: item.day,
             timeSlotIndex: item.slot,
@@ -526,16 +526,143 @@
             bookedPurpose: 'Amali',
             cycle,
             session: sessionKey,
-            lastUpdate: Date.now(),
+            lastUpdate: 0, // Tiada ikon kunci 24 jam pada slot salinan
             selectedWeek: week,
             updatedBy: '',
-            // Slot CA sentiasa tidak dikunci supaya pengajar boleh mengubahnya mengikut kursus masing-masing
-            lockedBySuperuser: item.ev.type === 'CA' ? false : !!item.ev.lockedBySuperuser,
+            // Semua slot sesi baharu tidak dikunci, walaupun dikunci pada sesi lepas
+            lockedBySuperuser: false,
+            copySize: parseInt(item.ev.duration) || 1,
+            copySource, // Slot asal: mengelakkan slot yang telah diisi pengajar disalin berulang
             // Penanda salinan: hilang sendiri sebaik sahaja slot dikemas kini, jadi "Batal Salinan" tidak memadam kerja pengajar
             copiedFromSession: true
         });
 
-        const CopySessionModal = ({ cycle, currentName, currentYear, hiddenSemesters, saturdayConfigs, onClose, onView }) => {
+        /* PERANCANG SALINAN: slot mengalir hari demi hari.
+           - Hari Kelepasan Am sesi lepas dilangkau: pengisian hari berikutnya mengambil tempatnya (tidak dibiarkan kosong).
+           - Hari Kelepasan Am sesi baharu dilangkau: pengisian dibawa ke hari seterusnya. */
+        const HOLIDAY_TEXT = /kelepasan\s*am|cuti\s*(umum|am|peristiwa|hka)|\bHKA\b|public\s*holiday/i;
+        const isHolidaySlot = (ev) => isActivity(ev) && HOLIDAY_TEXT.test(ev.topic || '');
+
+        const planSessionCopy = ({ cycle, source, target, sems, fromWeek, toWeek, templateWeek, includeActivities, holidays, saturdayConfigs, srcScope, dstScope, dstKey }) => {
+            const WEEKDAYS = ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat'];
+            const maxSlot = cycle === 'C' ? 12 : 10;
+            const breakWeeks = cycle === 'C' ? [] : [10, 21, 22, 23, 24, 25, 26]; // minggu cuti / peperiksaan
+            const cell = (w, d, sm, i) => `${w}|${d}|${sm}|${i}`;
+            const dayKey = (w, d, sm) => `${w}|${d}|${sm}`;
+            const weekendKey = (scope, w, d) => d === 'Sabtu' ? `${scope}-${w}` : `${scope}-${w}-Ahad`;
+            const weekend = cycle === 'C' ? ['Sabtu', 'Ahad'] : ['Sabtu'];
+
+            // Slot asal yang benar-benar kelihatan pada jadual, dikumpul mengikut hari
+            const seen = {}, srcDays = {}, srcHoliday = {};
+            source.slice().sort((a, b) => a.slot - b.slot).forEach(it => {
+                if (!it.ev.courseCode || isClosedSlot(cycle, it.day, it.slot) || seen[cell(it.week, it.day, it.sem, it.slot)]) return;
+                const covered = coveredSlots(cycle, it.day, it.slot, it.ev.duration);
+                covered.forEach(i => { seen[cell(it.week, it.day, it.sem, i)] = true; });
+                const k = dayKey(it.week, it.day, it.sem);
+                if (isHolidaySlot(it.ev)) { srcHoliday[k] = true; return; }
+                if (isActivity(it.ev) && !includeActivities) return;
+                (srcDays[k] = srcDays[k] || []).push({ ...it, size: covered.length });
+            });
+
+            const inScope = (t) => sems.includes(t.sem) && t.week >= fromWeek && t.week <= toWeek;
+            const oldCopies = target.filter(t => t.ev.copiedFromSession && inScope(t)); // salinan belum disentuh: disusun semula
+            const kept = target.filter(t => !(t.ev.copiedFromSession && inScope(t)));
+            const taken = {}, usedSources = {}, dstTextHoliday = {}, dstHasClass = {};
+            kept.forEach(t => {
+                if (isHolidaySlot(t.ev)) dstTextHoliday[dayKey(t.week, t.day, t.sem)] = true;
+                else if (!isActivity(t.ev)) dstHasClass[dayKey(t.week, t.day, t.sem)] = true;
+                coveredSlots(cycle, t.day, t.slot, t.ev.duration).forEach(i => { taken[cell(t.week, t.day, t.sem, i)] = t.ev; });
+                if (t.ev.copySource) usedSources[t.ev.copySource] = (usedSources[t.ev.copySource] || 0) + (t.ev.copySize || 1);
+            });
+
+            const isSrcHoliday = (w, d, sm) => holidays[`${srcScope}-${w}-${d}`] === true || (srcHoliday[dayKey(w, d, sm)] && !srcDays[dayKey(w, d, sm)]);
+            const isDstHoliday = (w, d, sm) => holidays[`${dstScope}-${w}-${d}`] === true || (dstTextHoliday[dayKey(w, d, sm)] && !dstHasClass[dayKey(w, d, sm)]);
+
+            const writes = [], weekendFlags = {};
+            let skipped = 0, overflow = 0, shifted = 0;
+
+            sems.forEach(sem => {
+                const from = [], to = [];
+                for (let w = fromWeek; w <= toWeek; w++) {
+                    if (breakWeeks.includes(w) || (sem.startsWith('T3') && w !== 20)) continue;
+                    const sw = templateWeek || w;
+                    [...WEEKDAYS, ...weekend].forEach(day => {
+                        const isWeekend = weekend.includes(day);
+                        const srcOpen = !isWeekend || saturdayConfigs[weekendKey(srcScope, sw, day)] === true;
+                        const items = srcDays[dayKey(sw, day, sem)] || [];
+                        const useSrc = srcOpen && !isSrcHoliday(sw, day, sem) && (!isWeekend || items.length > 0);
+                        if (useSrc) from.push({ items, w, day });
+                        // Sabtu/Ahad sesi baharu diguna jika sesi lepas menggunakannya, atau jika superuser sendiri membukanya
+                        const dstOpen = !isWeekend || useSrc || (!srcOpen && saturdayConfigs[weekendKey(dstScope, w, day)] === true);
+                        if (dstOpen && !isDstHoliday(w, day, sem)) to.push({ w, day });
+                    });
+                }
+
+                let pending = [];
+                to.forEach((dst, n) => {
+                    const free = (i) => i < maxSlot && !isClosedSlot(cycle, dst.day, i) && !taken[cell(dst.w, dst.day, sem, i)];
+                    const runAt = (start) => {
+                        let len = 0;
+                        while (free(start + len) && !(len > 0 && start + len === 10)) len++;
+                        return len;
+                    };
+                    const put = (it, start, size) => {
+                        const ev = { ...it.ev, duration: size };
+                        const data = makeFreshSlot({ ...it, day: dst.day, slot: start, ev }, cycle, dstKey, dst.w, it.origin);
+                        for (let i = start; i < start + size; i++) taken[cell(dst.w, dst.day, sem, i)] = data;
+                        if (weekend.includes(dst.day)) weekendFlags[weekendKey(dstScope, dst.w, dst.day)] = true;
+                        if (it.homeWeek !== dst.w || it.homeDay !== dst.day) shifted++;
+                        writes.push({ key: `${dstKey}-${dst.w}-${dst.day}-${sem}-${start}`, data });
+                    };
+                    const runs = () => {
+                        const out = [];
+                        for (let i = 0; i < maxSlot; i++) { const len = runAt(i); if (len > 0) { out.push({ start: i, len }); i += len - 1; } }
+                        return out;
+                    };
+                    const squeeze = (it) => { // cari ruang kosong pada hari ini; pecahkan jika perlu; pulangkan baki
+                        let left = it.size;
+                        while (left > 0) {
+                            const list = runs();
+                            if (list.length === 0) break;
+                            const whole = list.find(x => x.len >= left);
+                            const pick = whole || list.reduce((a, b) => b.len > a.len ? b : a);
+                            const size = Math.min(left, pick.len);
+                            put(it, pick.start, size);
+                            left -= size;
+                        }
+                        return left > 0 ? { ...it, size: left } : null;
+                    };
+
+                    const misfits = [];
+                    ((from[n] && from[n].items) || []).forEach(raw => {
+                        const it = { ...raw, origin: `${raw.id}@${from[n].w}`, homeWeek: from[n].w, homeDay: from[n].day };
+                        it.size -= usedSources[it.origin] || 0; // bahagian yang sudah diisi oleh pengajar dalam sesi baharu
+                        if (it.size <= 0) return;
+                        const occupant = taken[cell(dst.w, dst.day, sem, it.slot)];
+                        if (occupant && !occupant.copySource && occupant.courseCode === it.ev.courseCode) { skipped++; return; }
+                        if (runAt(it.slot) >= it.size) put(it, it.slot, it.size);
+                        else misfits.push(it);
+                    });
+                    pending = [...pending, ...misfits].map(squeeze).filter(Boolean);
+                });
+                overflow += pending.length + from.slice(to.length).reduce((sum, d) => sum + d.items.length, 0);
+            });
+
+            // Hanya tulis yang berubah; padam salinan lama yang telah berpindah
+            const oldById = {};
+            oldCopies.forEach(t => { oldById[t.id] = t.ev; });
+            const keep = {};
+            writes.forEach(w => { keep[w.key] = true; });
+            const changed = writes.filter(w => {
+                const o = oldById[w.key];
+                return !(o && o.copySource === w.data.copySource && o.courseCode === w.data.courseCode && o.type === w.data.type && o.duration === w.data.duration && o.topic === w.data.topic && !o.lockedBySuperuser && !o.lastUpdate);
+            });
+            const removals = oldCopies.filter(t => !keep[t.id]);
+            const stuck = kept.filter(t => inScope(t) && t.ev.copySource && isDstHoliday(t.week, t.day, t.sem)).length;
+            return { total: writes.length, changed, removals, skipped, overflow, shifted, stuck, weekendFlags };
+        };
+
+        const CopySessionModal = ({ cycle, currentName, currentYear, hiddenSemesters, saturdayConfigs, holidays, onClose, onView }) => {
             const names = SESSION_NAMES[cycle];
             const sourceNames = names.includes(currentName) ? names : [currentName, ...names];
             const isSecond = names.indexOf(currentName) === 1;
@@ -583,45 +710,22 @@
                 setStatus({ ok: true, text: 'Membaca slot...' });
                 try {
                     const [source, target] = await Promise.all([fetchSessionSlots(cycle, srcKey), fetchSessionSlots(cycle, dstKey)]);
-                    const cell = (w, d, sm, i) => `${w}|${d}|${sm}|${i}`;
-                    const taken = {};
-                    target.forEach(t => coveredSlots(cycle, t.day, t.slot, t.ev.duration).forEach(i => { taken[cell(t.week, t.day, t.sem, i)] = true; }));
-
-                    // Abaikan slot yang tidak kelihatan pada jadual asal (di bawah slot lain, waktu rehat, Sabtu/Ahad yang ditutup)
-                    const srcScope = scopeOf(srcKey, srcYear);
-                    const seen = {};
-                    const visible = source.slice().sort((a, b) => a.slot - b.slot).filter(it => {
-                        if (!it.ev.courseCode || isClosedSlot(cycle, it.day, it.slot)) return false;
-                        if (it.day === 'Sabtu' && !saturdayConfigs[`${srcScope}-${it.week}`]) return false;
-                        if (it.day === 'Ahad' && !(cycle === 'C' && saturdayConfigs[`${srcScope}-${it.week}-Ahad`])) return false;
-                        if (seen[cell(it.week, it.day, it.sem, it.slot)]) return false;
-                        coveredSlots(cycle, it.day, it.slot, it.ev.duration).forEach(i => { seen[cell(it.week, it.day, it.sem, i)] = true; });
-                        return sems.includes(it.sem) && (includeActivities || !isActivity(it.ev));
-                    });
-
-                    const writes = [];
-                    const weekendFlags = {};
-                    let skipped = 0;
-                    const dstScope = scopeOf(dstKey, dstYear);
-                    const breakWeeks = cycle === 'C' ? [] : [10, 21, 22, 23, 24, 25, 26];
-                    for (let w = fromWeek; w <= toWeek; w++) {
-                        if (templateWeek && breakWeeks.includes(w)) continue; // minggu cuti / peperiksaan
-                        visible.filter(it => it.week === (templateWeek || w)).forEach(it => {
-                            if (it.sem.startsWith('T3') && w !== 20) return;
-                            const cells = coveredSlots(cycle, it.day, it.slot, it.ev.duration).map(i => cell(w, it.day, it.sem, i));
-                            if (cells.some(c => taken[c])) { skipped++; return; }
-                            if (it.day === 'Sabtu') weekendFlags[`${dstScope}-${w}`] = true;
-                            if (it.day === 'Ahad') weekendFlags[`${dstScope}-${w}-Ahad`] = true;
-                            writes.push({ key: `${dstKey}-${w}-${it.day}-${it.sem}-${it.slot}`, data: makeFreshSlot(it, cycle, dstKey, w) });
-                        });
-                    }
-                    if (writes.length === 0) {
-                        setStatus({ ok: false, text: skipped > 0 ? `Tiada slot baharu: kesemua ${skipped} slot sudah berisi dalam sesi baharu.` : `Tiada slot dijumpai dalam sesi asal (${sessionDisplay(srcName, srcYear)}) bagi semester dan minggu yang dipilih.` });
+                    const plan = planSessionCopy({ cycle, source, target, sems, fromWeek, toWeek, templateWeek, includeActivities, holidays, saturdayConfigs, srcScope: scopeOf(srcKey, srcYear), dstScope: scopeOf(dstKey, dstYear), dstKey });
+                    const notes = [
+                        plan.shifted > 0 ? `${plan.shifted} slot dianjak mengikut hari kelepasan.` : '',
+                        plan.skipped > 0 ? `${plan.skipped} slot dilangkau kerana sudah berisi.` : '',
+                        plan.overflow > 0 ? `PERHATIAN: ${plan.overflow} slot tidak muat sebelum minggu terakhir dan perlu diisi sendiri.` : '',
+                        plan.stuck > 0 ? `PERHATIAN: ${plan.stuck} slot yang telah dikemas kini pengajar berada pada hari cuti dan perlu dipindahkan sendiri.` : ''
+                    ].filter(Boolean).join(' ');
+                    if (source.length === 0 || (plan.total === 0 && !notes)) {
+                        // Jangan padam apa-apa jika sesi asal tiada slot untuk disalin
+                        setStatus({ ok: false, text: `Tiada slot untuk disalin daripada ${sessionDisplay(srcName, srcYear)} bagi semester dan minggu yang dipilih.` });
                     } else {
                         const col = cycleCollection(cycle);
-                        await commitInChunks(writes, (batch, w) => batch.set(col.doc(w.key), w.data), 'Menyalin');
-                        if (Object.keys(weekendFlags).length > 0) await mergeSharedMeta('saturday_configs', weekendFlags);
-                        setStatus({ ok: true, done: true, text: `Selesai: ${writes.length} slot disalin ke ${sessionDisplay(dstName, dstYear)}.${skipped > 0 ? ` ${skipped} slot dilangkau kerana sudah berisi.` : ''}` });
+                        await commitInChunks(plan.changed, (batch, w) => batch.set(col.doc(w.key), w.data), 'Menyalin');
+                        await commitInChunks(plan.removals, (batch, t) => batch.delete(col.doc(t.id)), 'Menyusun semula');
+                        if (Object.keys(plan.weekendFlags).length > 0) await mergeSharedMeta('saturday_configs', plan.weekendFlags);
+                        setStatus({ ok: true, done: true, text: `Selesai: ${plan.total} slot tersusun dalam ${sessionDisplay(dstName, dstYear)}. ${notes}` });
                     }
                 } catch (err) {
                     console.error('Gagal menyalin sesi:', err);
@@ -685,15 +789,16 @@
                                 {hiddenInTarget.length > 0 && <p className="text-[11px] font-bold text-amber-700">{hiddenInTarget.join(', ')} sedang disorok dalam sesi baharu.</p>}
                             </div>
                             <div className="grid grid-cols-3 gap-4">
-                                <div className="space-y-1"><label className={lab}>Dari Minggu</label><select className={box} value={fromWeek} onChange={e => setFromWeek(parseInt(e.target.value))}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
-                                <div className="space-y-1"><label className={lab}>Hingga Minggu</label><select className={box} value={toWeek} onChange={e => setToWeek(parseInt(e.target.value))}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
-                                <div className="space-y-1"><label className={lab}>Contoh Slot</label><select aria-label="Contoh Slot" className={box} value={templateWeek} onChange={e => setTemplateWeek(parseInt(e.target.value))}><option value={0}>Ikut minggu asal</option>{weeks.map(w => <option key={w} value={w}>M{w} untuk semua</option>)}</select></div>
+                                <div className="space-y-1"><label className={lab}>Dari Minggu</label><select className={box} value={fromWeek} onChange={e => { setFromWeek(parseInt(e.target.value)); setStatus(null); }}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
+                                <div className="space-y-1"><label className={lab}>Hingga Minggu</label><select className={box} value={toWeek} onChange={e => { setToWeek(parseInt(e.target.value)); setStatus(null); }}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
+                                <div className="space-y-1"><label className={lab}>Contoh Slot</label><select aria-label="Contoh Slot" className={box} value={templateWeek} onChange={e => { setTemplateWeek(parseInt(e.target.value)); setStatus(null); }}><option value={0}>Ikut minggu asal</option>{weeks.map(w => <option key={w} value={w}>M{w} untuk semua</option>)}</select></div>
                             </div>
                             <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
-                                <input type="checkbox" className="w-4 h-4" checked={includeActivities} onChange={e => setIncludeActivities(e.target.checked)} />
+                                <input type="checkbox" className="w-4 h-4" checked={includeActivities} onChange={e => { setIncludeActivities(e.target.checked); setStatus(null); }} />
                                 Salin juga aktiviti Lain-lain, Taklimat dan Penyediaan
                             </label>
-                            <p className="text-[11px] font-bold text-slate-500">Hanya kod kursus dan jenis sesi disalin. Nama pengajar, tajuk dan tempahan IL dikosongkan. Slot yang sudah berisi dalam sesi baharu tidak ditindih.</p>
+                            <p className="text-[11px] font-bold text-slate-500">Hanya kod kursus dan jenis sesi disalin. Nama pengajar, tajuk dan tempahan IL dikosongkan, dan semua slot tidak dikunci. Slot yang telah diisi pengajar tidak ditindih.</p>
+                            <p className="text-[11px] font-bold text-rose-600">Hari Kelepasan Am: tandakan "Cuti HKA/CT" pada sesi baharu dahulu. Jika cuti ditambah selepas salinan, tekan Salin Slot sekali lagi untuk menyusun semula.</p>
                             {!isScoped && <p className="text-[11px] font-bold text-amber-700">Perhatian: sesi baharu yang dipilih ialah tahun {LEGACY_YEAR}.</p>}
                             {status && <div role="status" className={`p-4 rounded-2xl border-2 text-xs font-bold ${status.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-100 border-red-300 text-red-800'}`}>{status.text}</div>}
                         </div>
@@ -1000,7 +1105,8 @@
                     lastUpdate: Date.now(),
                     selectedWeek: selectedWeek,
                     updatedBy: currentUserSavedName,
-                    lockedBySuperuser: !!formData.lockedBySuperuser
+                    lockedBySuperuser: !!formData.lockedBySuperuser,
+                    ...(formData.copySource ? { copySource: formData.copySource, copySize: formData.copySize || 1 } : {})
                 };
 
                 const localKey = `tmp_events_cycle_${academicCycle}`;
@@ -2283,6 +2389,7 @@
                             currentYear={sessionYear}
                             hiddenSemesters={hiddenSemesters}
                             saturdayConfigs={saturdayConfigs}
+                            holidays={holidays}
                             onClose={() => setIsCopyModalOpen(false)}
                             onView={(name, year) => { setSessionName(name); setYearByCycle(prev => ({ ...prev, [academicCycle]: year })); setIsCopyModalOpen(false); }}
                         />
