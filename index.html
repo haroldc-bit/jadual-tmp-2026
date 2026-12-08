@@ -434,6 +434,280 @@
             }
         };
 
+        /* ===================== SESI BERTAHUN & SALIN SESI ===================== */
+        const LEGACY_YEAR = 2026; // Data 2026 disimpan dengan kunci asal (tanpa tahun)
+        const HIDE_SEMESTER_SESSION = 'Januari - Jun 2027';
+        const HIDEABLE_SEMESTERS = ['T1SI', 'T1SII'];
+        const SESSION_NAMES = {
+            A: ['Januari - Jun', 'Julai - Disember'],
+            B: ['April - September', 'Oktober - Mac'],
+            C: ['April - September', 'Oktober - Mac']
+        };
+
+        // Versi B & C: sesi Oktober - Mac merentas tahun, jadi Januari - Mac masih dikira tahun sebelumnya
+        const defaultSessionYear = (cycle) => {
+            const now = new Date();
+            const y = (cycle !== 'A' && now.getMonth() < 3) ? now.getFullYear() - 1 : now.getFullYear();
+            return Math.max(y, LEGACY_YEAR);
+        };
+        const sessionYears = () => {
+            const last = Math.max(new Date().getFullYear(), LEGACY_YEAR) + 2;
+            return Array.from({ length: last - LEGACY_YEAR + 1 }, (_, i) => LEGACY_YEAR + i);
+        };
+        const makeSessionKey = (name, year) => year === LEGACY_YEAR ? name : `${name} ${year}`;
+        const sessionDisplay = (name, year) => name === 'Oktober - Mac' ? `Oktober ${year} - Mac ${year + 1}` : `${name} ${year}`;
+
+        // Cadangan tarikh M1: Isnin pertama bulan sesi bermula (boleh ditukar di "Mula M1")
+        const defaultStartDate = (name, year) => {
+            const month = name.startsWith('Julai') ? 6 : name.startsWith('April') ? 3 : name.startsWith('Oktober') ? 9 : 0;
+            const d = new Date(year, month, 1);
+            while (d.getDay() !== 1) d.setDate(d.getDate() + 1);
+            return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+        };
+
+        const mergeSharedMeta = (docId, data) => {
+            if (!window.TMP_DB) return Promise.resolve();
+            const { db, appId } = window.TMP_DB;
+            return db.doc(`artifacts/${appId}/public/data/jadual_meta_shared/${docId}`).set(data, { merge: true }).catch(err => console.error(err));
+        };
+
+        const cycleCollection = (cycle) => {
+            const { db, appId } = window.TMP_DB;
+            return db.collection(`artifacts/${appId}/public/data/jadual_cycle_${cycle}`);
+        };
+        // Hanya muat slot bagi sesi berkenaan (ikut awalan ID dokumen), bukan keseluruhan arkib semua sesi
+        const sessionQuery = (cycle, sessionKey) => {
+            const id = firebase.firestore.FieldPath.documentId();
+            return cycleCollection(cycle).where(id, '>=', `${sessionKey}-`).where(id, '<', `${sessionKey}-`);
+        };
+        const fetchSessionSlots = async (cycle, sessionKey) => {
+            const snap = await sessionQuery(cycle, sessionKey).get({ source: 'server' });
+            const list = [];
+            snap.forEach(docSnap => {
+                const m = docSnap.id.match(/^(.+)-(\d+)-([^-]+)-([^-]+)-(\d+)$/);
+                if (m && m[1] === sessionKey) list.push({ id: docSnap.id, week: parseInt(m[2]), day: m[3], sem: m[4], slot: parseInt(m[5]), ev: docSnap.data() });
+            });
+            return list;
+        };
+
+        // Slot rehat / tutup, sama seperti peraturan paparan jadual
+        const isClosedSlot = (cycle, day, idx) => idx === 2
+            || (day === 'Jumaat' ? [4, 5, 6].includes(idx) : idx === 6)
+            || idx >= (cycle === 'C' ? 12 : 10)
+            || (cycle === 'C' && idx >= 10 && (day === 'Sabtu' || day === 'Ahad'));
+        const coveredSlots = (cycle, day, start, duration) => {
+            const out = [start];
+            for (let i = start + 1; i < start + (parseInt(duration) || 1); i++) {
+                if (isClosedSlot(cycle, day, i) || i === 10) break;
+                out.push(i);
+            }
+            return out;
+        };
+
+        const ACTIVITY_TYPES = ['Lain-lain', 'Taklimat', 'Penyediaan'];
+        const isActivity = (ev) => ACTIVITY_TYPES.includes(ev.type) || (ev.type !== 'IL' && String(ev.courseCode || '').toUpperCase() === 'LAIN-LAIN');
+
+        // Slot sesi baharu: kod kursus & jenis sesi sahaja. Pengajar, tajuk, bench tutor, bilangan dan tempahan IL dikosongkan.
+        const makeFreshSlot = (item, cycle, sessionKey, week) => ({
+            id: Math.random().toString(36).substr(2, 9),
+            day: item.day,
+            timeSlotIndex: item.slot,
+            semester: item.sem,
+            courseCode: item.ev.type === 'IL' ? 'Lain-Lain' : item.ev.courseCode,
+            type: item.ev.type || 'Kuliah',
+            duration: parseInt(item.ev.duration) || 1,
+            topic: isActivity(item.ev) ? (item.ev.topic || '') : '',
+            instructor: '',
+            benchTutors: '',
+            sessionNumber: '',
+            align: item.ev.align || 'left',
+            isBooked: false,
+            bookedCourse: '',
+            bookedPurpose: 'Amali',
+            cycle,
+            session: sessionKey,
+            lastUpdate: Date.now(),
+            selectedWeek: week,
+            updatedBy: '',
+            // Slot CA sentiasa tidak dikunci supaya pengajar boleh mengubahnya mengikut kursus masing-masing
+            lockedBySuperuser: item.ev.type === 'CA' ? false : !!item.ev.lockedBySuperuser,
+            // Penanda salinan: hilang sendiri sebaik sahaja slot dikemas kini, jadi "Batal Salinan" tidak memadam kerja pengajar
+            copiedFromSession: true
+        });
+
+        const CopySessionModal = ({ cycle, currentName, currentYear, hiddenSemesters, saturdayConfigs, onClose, onView }) => {
+            const names = SESSION_NAMES[cycle];
+            const sourceNames = names.includes(currentName) ? names : [currentName, ...names];
+            const isSecond = names.indexOf(currentName) === 1;
+            const [srcName, setSrcName] = useState(currentName);
+            const [srcYear, setSrcYear] = useState(currentYear);
+            const [dstName, setDstName] = useState(isSecond ? names[0] : names[1]);
+            const [dstYear, setDstYear] = useState(isSecond ? currentYear + 1 : currentYear);
+            const allSems = ['T1SI', 'T1SII', 'T2SI', 'T2SII', 'T3SI', 'T3SII'];
+            const [sems, setSems] = useState(['T2SI']);
+            const [fromWeek, setFromWeek] = useState(1);
+            const [toWeek, setToWeek] = useState(26);
+            const [templateWeek, setTemplateWeek] = useState(0); // 0 = ikut minggu asal
+            const [includeActivities, setIncludeActivities] = useState(false);
+            const [busy, setBusy] = useState(false);
+            const [status, setStatus] = useState(null);
+
+            const srcKey = makeSessionKey(srcName, srcYear);
+            const dstKey = makeSessionKey(dstName, dstYear);
+            const isScoped = dstYear !== LEGACY_YEAR;
+            const scopeOf = (key, year) => year === LEGACY_YEAR ? cycle : `${cycle}~${key}`;
+            const weeks = Array.from({ length: 26 }, (_, i) => i + 1);
+            const hiddenInTarget = sems.filter(x => cycle === 'A' && dstKey === HIDE_SEMESTER_SESSION && hiddenSemesters[x]);
+
+            const commitInChunks = async (items, apply, label) => {
+                const { db } = window.TMP_DB;
+                for (let i = 0; i < items.length; i += 400) {
+                    const batch = db.batch();
+                    items.slice(i, i + 400).forEach(it => apply(batch, it));
+                    await batch.commit();
+                    setStatus({ ok: true, text: `${label} ${Math.min(i + 400, items.length)} / ${items.length} slot...` });
+                }
+            };
+
+            const validate = () => {
+                if (!window.TMP_DB) return 'Pangkalan data tidak dapat dihubungi.';
+                if (sems.length === 0) return 'Sila pilih sekurang-kurangnya satu semester.';
+                if (fromWeek > toWeek) return 'Julat minggu tidak sah.';
+                return '';
+            };
+
+            const handleCopy = async () => {
+                const problem = srcKey === dstKey ? 'Sesi asal dan sesi baharu tidak boleh sama.' : validate();
+                if (problem) { setStatus({ ok: false, text: problem }); return; }
+                setBusy(true);
+                setStatus({ ok: true, text: 'Membaca slot...' });
+                try {
+                    const [source, target] = await Promise.all([fetchSessionSlots(cycle, srcKey), fetchSessionSlots(cycle, dstKey)]);
+                    const cell = (w, d, sm, i) => `${w}|${d}|${sm}|${i}`;
+                    const taken = {};
+                    target.forEach(t => coveredSlots(cycle, t.day, t.slot, t.ev.duration).forEach(i => { taken[cell(t.week, t.day, t.sem, i)] = true; }));
+
+                    // Abaikan slot yang tidak kelihatan pada jadual asal (di bawah slot lain, waktu rehat, Sabtu/Ahad yang ditutup)
+                    const srcScope = scopeOf(srcKey, srcYear);
+                    const seen = {};
+                    const visible = source.slice().sort((a, b) => a.slot - b.slot).filter(it => {
+                        if (!it.ev.courseCode || isClosedSlot(cycle, it.day, it.slot)) return false;
+                        if (it.day === 'Sabtu' && !saturdayConfigs[`${srcScope}-${it.week}`]) return false;
+                        if (it.day === 'Ahad' && !(cycle === 'C' && saturdayConfigs[`${srcScope}-${it.week}-Ahad`])) return false;
+                        if (seen[cell(it.week, it.day, it.sem, it.slot)]) return false;
+                        coveredSlots(cycle, it.day, it.slot, it.ev.duration).forEach(i => { seen[cell(it.week, it.day, it.sem, i)] = true; });
+                        return sems.includes(it.sem) && (includeActivities || !isActivity(it.ev));
+                    });
+
+                    const writes = [];
+                    const weekendFlags = {};
+                    let skipped = 0;
+                    const dstScope = scopeOf(dstKey, dstYear);
+                    const breakWeeks = cycle === 'C' ? [] : [10, 21, 22, 23, 24, 25, 26];
+                    for (let w = fromWeek; w <= toWeek; w++) {
+                        if (templateWeek && breakWeeks.includes(w)) continue; // minggu cuti / peperiksaan
+                        visible.filter(it => it.week === (templateWeek || w)).forEach(it => {
+                            if (it.sem.startsWith('T3') && w !== 20) return;
+                            const cells = coveredSlots(cycle, it.day, it.slot, it.ev.duration).map(i => cell(w, it.day, it.sem, i));
+                            if (cells.some(c => taken[c])) { skipped++; return; }
+                            if (it.day === 'Sabtu') weekendFlags[`${dstScope}-${w}`] = true;
+                            if (it.day === 'Ahad') weekendFlags[`${dstScope}-${w}-Ahad`] = true;
+                            writes.push({ key: `${dstKey}-${w}-${it.day}-${it.sem}-${it.slot}`, data: makeFreshSlot(it, cycle, dstKey, w) });
+                        });
+                    }
+                    if (writes.length === 0) {
+                        setStatus({ ok: false, text: skipped > 0 ? `Tiada slot baharu: kesemua ${skipped} slot sudah berisi dalam sesi baharu.` : `Tiada slot dijumpai dalam sesi asal (${sessionDisplay(srcName, srcYear)}) bagi semester dan minggu yang dipilih.` });
+                    } else {
+                        const col = cycleCollection(cycle);
+                        await commitInChunks(writes, (batch, w) => batch.set(col.doc(w.key), w.data), 'Menyalin');
+                        if (Object.keys(weekendFlags).length > 0) await mergeSharedMeta('saturday_configs', weekendFlags);
+                        setStatus({ ok: true, done: true, text: `Selesai: ${writes.length} slot disalin ke ${sessionDisplay(dstName, dstYear)}.${skipped > 0 ? ` ${skipped} slot dilangkau kerana sudah berisi.` : ''}` });
+                    }
+                } catch (err) {
+                    console.error('Gagal menyalin sesi:', err);
+                    setStatus({ ok: false, text: 'Salinan tidak lengkap. Semak sambungan internet dan tekan Salin sekali lagi; slot yang telah disalin tidak akan berulang.' });
+                }
+                setBusy(false);
+            };
+
+            const handleUndo = async () => {
+                const problem = validate();
+                if (problem) { setStatus({ ok: false, text: problem }); return; }
+                setBusy(true);
+                try {
+                    const items = (await fetchSessionSlots(cycle, dstKey)).filter(t => t.ev.copiedFromSession && sems.includes(t.sem) && t.week >= fromWeek && t.week <= toWeek);
+                    if (items.length === 0) {
+                        setStatus({ ok: false, text: 'Tiada slot salinan yang boleh dibatalkan.' });
+                    } else if (window.confirm(`Padam ${items.length} slot salinan (${sems.join(', ')}) daripada ${sessionDisplay(dstName, dstYear)}? Slot yang telah dikemas kini tidak akan dipadam.`)) {
+                        const col = cycleCollection(cycle);
+                        await commitInChunks(items, (batch, t) => batch.delete(col.doc(t.id)), 'Memadam');
+                        setStatus({ ok: true, text: `${items.length} slot salinan dipadam daripada ${sessionDisplay(dstName, dstYear)}.` });
+                    }
+                } catch (err) {
+                    console.error('Gagal membatalkan salinan:', err);
+                    setStatus({ ok: false, text: 'Gagal membatalkan salinan. Semak sambungan internet dan cuba lagi.' });
+                }
+                setBusy(false);
+            };
+
+            const box = "w-full p-3 bg-slate-50 border-2 rounded-xl font-black text-xs text-black";
+            const lab = "text-[11px] font-black text-slate-400 uppercase";
+            const sessionPicker = (label, list, name, setName, year, setYear) => (
+                <div className="space-y-1">
+                    <label className={lab}>{label}</label>
+                    <div className="flex gap-2">
+                        <select aria-label={label} className={box} value={name} onChange={e => { setName(e.target.value); setStatus(null); }}>{list.map(n => <option key={n}>{n}</option>)}</select>
+                        <select aria-label={`${label} tahun`} className={box} style={{ width: '90px' }} value={year} onChange={e => { setYear(parseInt(e.target.value)); setStatus(null); }}>{sessionYears().map(y => <option key={y} value={y}>{y}</option>)}</select>
+                    </div>
+                </div>
+            );
+
+            return (
+                <div className="fixed inset-0 z-[800] flex items-center justify-center p-4 bg-slate-900/90 backdrop-blur-sm no-print">
+                    <div className="bg-white rounded-[3rem] shadow-2xl w-full max-w-xl max-h-[95vh] overflow-hidden border-4 border-cyan-700 flex flex-col text-black">
+                        <div className="bg-cyan-50 px-10 py-6 border-b-2 border-cyan-100 flex justify-between items-center">
+                            <h3 className="font-black text-lg uppercase text-cyan-900">📋 Salin Sesi: Versi {cycle}</h3>
+                            <button disabled={busy} onClick={onClose} className="bg-white text-cyan-700 p-2 rounded-xl shadow-md"><Icons.X /></button>
+                        </div>
+                        <div className="p-8 overflow-y-auto flex-1 space-y-5">
+                            <div className="grid grid-cols-2 gap-4">
+                                {sessionPicker('Sesi Asal', sourceNames, srcName, setSrcName, srcYear, setSrcYear)}
+                                {sessionPicker('Sesi Baharu', names, dstName, setDstName, dstYear, setDstYear)}
+                            </div>
+                            <p className="text-xs font-bold text-cyan-900">{sessionDisplay(srcName, srcYear)} ➜ {sessionDisplay(dstName, dstYear)}</p>
+                            <div className="space-y-1">
+                                <label className={lab}>Semester</label>
+                                <div className="flex flex-wrap gap-2">
+                                    {allSems.map(x => (
+                                        <button key={x} onClick={() => { setSems(sems.includes(x) ? sems.filter(y => y !== x) : [...sems, x]); setStatus(null); }} className={`px-4 py-2 rounded-xl text-[11px] font-black border-2 ${sems.includes(x) ? 'bg-cyan-700 border-cyan-700 text-white' : 'bg-white border-slate-200 text-slate-400'}`}>{x}</button>
+                                    ))}
+                                </div>
+                                {hiddenInTarget.length > 0 && <p className="text-[11px] font-bold text-amber-700">{hiddenInTarget.join(', ')} sedang disorok dalam sesi baharu.</p>}
+                            </div>
+                            <div className="grid grid-cols-3 gap-4">
+                                <div className="space-y-1"><label className={lab}>Dari Minggu</label><select className={box} value={fromWeek} onChange={e => setFromWeek(parseInt(e.target.value))}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
+                                <div className="space-y-1"><label className={lab}>Hingga Minggu</label><select className={box} value={toWeek} onChange={e => setToWeek(parseInt(e.target.value))}>{weeks.map(w => <option key={w} value={w}>M{w}</option>)}</select></div>
+                                <div className="space-y-1"><label className={lab}>Contoh Slot</label><select aria-label="Contoh Slot" className={box} value={templateWeek} onChange={e => setTemplateWeek(parseInt(e.target.value))}><option value={0}>Ikut minggu asal</option>{weeks.map(w => <option key={w} value={w}>M{w} untuk semua</option>)}</select></div>
+                            </div>
+                            <label className="flex items-center gap-2 text-xs font-bold cursor-pointer">
+                                <input type="checkbox" className="w-4 h-4" checked={includeActivities} onChange={e => setIncludeActivities(e.target.checked)} />
+                                Salin juga aktiviti Lain-lain, Taklimat dan Penyediaan
+                            </label>
+                            <p className="text-[11px] font-bold text-slate-500">Hanya kod kursus dan jenis sesi disalin. Nama pengajar, tajuk dan tempahan IL dikosongkan. Slot yang sudah berisi dalam sesi baharu tidak ditindih.</p>
+                            {!isScoped && <p className="text-[11px] font-bold text-amber-700">Perhatian: sesi baharu yang dipilih ialah tahun {LEGACY_YEAR}.</p>}
+                            {status && <div role="status" className={`p-4 rounded-2xl border-2 text-xs font-bold ${status.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-red-100 border-red-300 text-red-800'}`}>{status.text}</div>}
+                        </div>
+                        <div className="p-6 bg-slate-50 border-t-2 flex gap-3">
+                            <button disabled={busy} onClick={handleUndo} className="flex-1 py-4 bg-white text-red-600 border-2 border-red-100 rounded-2xl text-[11px] font-black uppercase disabled:opacity-50">Batal Salinan</button>
+                            {status && status.done
+                                ? <button onClick={() => onView(dstName, dstYear)} className="flex-[2] py-4 bg-emerald-600 text-white rounded-2xl text-xs font-black uppercase">Lihat Sesi Baharu</button>
+                                : <button disabled={busy} onClick={handleCopy} className="flex-[2] py-4 bg-cyan-700 text-white rounded-2xl text-xs font-black uppercase shadow-xl disabled:opacity-50">{busy ? 'Sila tunggu...' : 'Salin Slot'}</button>}
+                        </div>
+                    </div>
+                </div>
+            );
+        };
+
         const App = () => {
             const JATA_NEGARA_FILE_ID = "1ZqpkDsIF_OsgLW8zvLePk6HKlwMX8WMM";
 
@@ -446,8 +720,20 @@
             const [loginError, setLoginError] = useState("");
             const [academicCycle, setAcademicCycle] = useState('A'); 
             const [selectedWeek, setSelectedWeek] = useState(1);
-            const [sessionStartDate, setSessionStartDate] = useState('2026-01-05');
-            const [academicSession, setAcademicSession] = useState('Januari - Jun');
+            const [legacyStartDate, setLegacyStartDate] = useState('2026-01-05'); // Tarikh mula sedia ada (sesi 2026)
+            const [sessionStartDates, setSessionStartDates] = useState({}); // Tarikh mula bagi sesi 2027 dan seterusnya
+            const [sessionName, setSessionName] = useState('Januari - Jun');
+            const [yearByCycle, setYearByCycle] = useState({ A: defaultSessionYear('A'), B: defaultSessionYear('B'), C: defaultSessionYear('C') });
+            const [hiddenSemesters, setHiddenSemesters] = useState({});
+            const [isCopyModalOpen, setIsCopyModalOpen] = useState(false);
+
+            // TAHUN SESI: data 2026 kekal menggunakan kunci asal (tanpa tahun). Mulai 2027, tahun ditambah pada nama sesi
+            // supaya setiap sesi disimpan berasingan dan sesi lama tidak ditindih.
+            const sessionYear = yearByCycle[academicCycle];
+            const academicSession = makeSessionKey(sessionName, sessionYear);
+            const metaScope = sessionYear === LEGACY_YEAR ? academicCycle : `${academicCycle}~${academicSession}`;
+            const signatureDocId = sessionYear === LEGACY_YEAR ? 'signatures' : `signatures_${academicSession}`;
+            const sessionStartDate = sessionYear === LEGACY_YEAR ? legacyStartDate : (sessionStartDates[metaScope] || defaultStartDate(sessionName, sessionYear));
             const [events, setEvents] = useState({});
             const [courseLimits, setCourseLimits] = useState({}); 
             const [isTimetableLocked, setIsTimetableLocked] = useState(false);
@@ -516,7 +802,10 @@
             // Senarai 'semesters' asal tidak diubah; minggu lain kekal 4 baris semester.
             const EXTRA_SEMESTER_WEEK = 20;
             const extraWeekSemesters = ['T3SI', 'T3SII'];
-            const activeSemesters = selectedWeek === EXTRA_SEMESTER_WEEK ? [...semesters, ...extraWeekSemesters] : semesters;
+            // SOROK SEMESTER: Versi A, Sesi Januari - Jun 2027 sahaja. Hanya superuser boleh menukar T1SI / T1SII.
+            const canHideSemesters = academicCycle === 'A' && academicSession === HIDE_SEMESTER_SESSION;
+            const isSemesterHidden = (sem) => canHideSemesters && hiddenSemesters[sem] === true;
+            const activeSemesters = (selectedWeek === EXTRA_SEMESTER_WEEK ? [...semesters, ...extraWeekSemesters] : semesters).filter(sem => !isSemesterHidden(sem));
             const baseDays = ['Isnin', 'Selasa', 'Rabu', 'Khamis', 'Jumaat', 'Sabtu'];
             // Hari Ahad hanya wujud dalam Versi C (dihidupkan per minggu melalui suis "Ahad")
             const days = academicCycle === 'C' ? [...baseDays, 'Ahad'] : baseDays;
@@ -774,7 +1063,7 @@
                 if (window.TMP_DB) {
                     const { db, appId, doc, setDoc } = window.TMP_DB;
                     try { 
-                        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, 'signatures'), next);
+                        await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, signatureDocId), next);
                     } catch(err) { console.error("Firebase Gagal:", err); }
                 }
             };
@@ -797,7 +1086,7 @@
                 const next = { ...footerData, [field]: val };
                 setFooterData(next);
                 const { db, appId, doc, setDoc } = window.TMP_DB;
-                try { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, 'signatures'), next); } catch(e) {}
+                try { await setDoc(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, signatureDocId), next); } catch(e) {}
             };
 
             const saveLimits = async (newLimits) => {
@@ -814,7 +1103,13 @@
             };
 
             const handleStartDateChange = async (newDate) => {
-                setSessionStartDate(newDate);
+                if (sessionYear !== LEGACY_YEAR) {
+                    if (userRole === 'viewer') return;
+                    setSessionStartDates(prev => ({ ...prev, [metaScope]: newDate }));
+                    mergeSharedMeta('session_start_dates', { [metaScope]: newDate });
+                    return;
+                }
+                setLegacyStartDate(newDate);
                 if (userRole !== 'viewer' && window.TMP_DB) {
                     const { db, appId, doc, setDoc } = window.TMP_DB;
                     try {
@@ -886,9 +1181,9 @@
                 });
             };
 
-            const currentWeekHasSaturday = useMemo(() => saturdayConfigs[`${academicCycle}-${selectedWeek}`] === true, [saturdayConfigs, selectedWeek, academicCycle]);
+            const currentWeekHasSaturday = useMemo(() => saturdayConfigs[`${metaScope}-${selectedWeek}`] === true, [saturdayConfigs, selectedWeek, academicCycle, metaScope]);
             // VERSI C: suis Ahad disimpan dalam dokumen saturday_configs sedia ada dengan kunci "C-<minggu>-Ahad" (tidak menyentuh kunci Versi A/B)
-            const currentWeekHasSunday = useMemo(() => academicCycle === 'C' && saturdayConfigs[`C-${selectedWeek}-Ahad`] === true, [saturdayConfigs, selectedWeek, academicCycle]);
+            const currentWeekHasSunday = useMemo(() => academicCycle === 'C' && saturdayConfigs[`${metaScope}-${selectedWeek}-Ahad`] === true, [saturdayConfigs, selectedWeek, academicCycle, metaScope]);
             const visibleDays = useMemo(() => {
                 const list = baseDays.slice(0, 5);
                 if (currentWeekHasSaturday) list.push('Sabtu');
@@ -897,7 +1192,7 @@
             }, [currentWeekHasSaturday, currentWeekHasSunday]);
 
             const weekStatus = useMemo(() => {
-                let customStatus = weekStatuses[`${academicCycle}-${selectedWeek}`];
+                let customStatus = weekStatuses[`${metaScope}-${selectedWeek}`];
                 if (customStatus === "PEPERIKSAAN") customStatus = "PEPERIKSAAN AKHIR SEMESTER";
                 if (customStatus && customStatus !== "NORMAL") return customStatus;
                 if (customStatus === "NORMAL") return "NORMAL";
@@ -908,7 +1203,7 @@
                 if ([21, 22, 23].includes(selectedWeek)) return "PEPERIKSAAN AKHIR SEMESTER";
                 if ([24, 25, 26].includes(selectedWeek)) return "CUTI AKHIR SEMESTER";
                 return "NORMAL";
-            }, [selectedWeek, weekStatuses, academicCycle]);
+            }, [selectedWeek, weekStatuses, academicCycle, metaScope]);
 
             const autoWeekRange = useMemo(() => {
                 const start = new Date(sessionStartDate);
@@ -919,9 +1214,8 @@
             }, [sessionStartDate, selectedWeek, currentWeekHasSaturday, currentWeekHasSunday]);
 
             const currentSessionAcademic = useMemo(() => {
-                const yr = new Date().getFullYear();
-                return academicSession === 'Oktober - Mac' ? `Oktober ${yr} - Mac ${yr + 1}` : `${academicSession} ${yr}`;
-            }, [academicSession]);
+                return sessionDisplay(sessionName, sessionYear);
+            }, [sessionName, sessionYear]);
 
             const dashboardData = useMemo(() => {
                 const courseSum = {}, instructorSum = {};
@@ -953,6 +1247,12 @@
                 }
             }, [selectedWeek]);
 
+            // Jika semester yang sedang dipilih disorok, kembalikan pilihan kepada semester yang masih dipaparkan
+            useEffect(() => {
+                if (isSemesterHidden(filterSemester)) setFilterSemester('SEMUA');
+                if (isSemesterHidden(footerSemActive)) setFooterSemActive(activeSemesters[0]);
+            }, [hiddenSemesters, academicCycle, academicSession, filterSemester, footerSemActive]);
+
             useEffect(() => {
                 setTempPreparedName(footerData[`preparedName_${footerSemActive}`] || '');
                 setTempPreparedDate(footerData[`preparedDate_${footerSemActive}`] || '');
@@ -982,10 +1282,10 @@
                 if (!dbReady || !isAuthorized || !window.TMP_DB || !user) return;
                 const { db, appId, collection, onSnapshot, doc } = window.TMP_DB;
                 
-                let unsubEv, unsubLim, unsubSig, unsubSat, unsubHol, unsubLock, unsubStartDate, unsubWeekLocks;
+                let unsubEv, unsubLim, unsubSig, unsubSat, unsubHol, unsubLock, unsubStartDate, unsubWeekLocks, unsubStartDates, unsubHidden;
 
                 try {
-                    unsubEv = onSnapshot(collection(db, 'artifacts', appId, 'public', 'data', `jadual_cycle_${academicCycle}`), (s) => {
+                    unsubEv = onSnapshot(sessionQuery(academicCycle, academicSession), (s) => {
                         const d = {}; s.forEach(docSnap => { d[docSnap.id] = docSnap.data(); }); setEvents(d);
                     }, (err) => console.error("Firestore loading error (events):", err));
                 } catch(e) { console.error(e); }
@@ -995,7 +1295,7 @@
                 } catch(e) { console.error(err); }
 
                 try {
-                    unsubSig = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, 'signatures'), (d) => { if(d.exists()) setFooterData(d.data()); }, (err) => console.error(err));
+                    unsubSig = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', `jadual_meta_${academicCycle}`, signatureDocId), (d) => { if(d.exists()) setFooterData(d.data()); else if (signatureDocId !== 'signatures') setFooterData({}); }, (err) => console.error(err));
                 } catch(e) { console.error(err); }
 
                 try {
@@ -1015,7 +1315,7 @@
                 try {
                     unsubStartDate = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'jadual_meta_shared', 'session_start_date'), (d) => {
                         if (d.exists() && d.data().date) {
-                            setSessionStartDate(d.data().date);
+                            setLegacyStartDate(d.data().date);
                         }
                     }, (err) => console.error(err));
                 } catch(e) { console.error(err); }
@@ -1028,7 +1328,17 @@
                     }, (err) => console.error(err));
                 } catch(e) { console.error(err); }
 
+                try {
+                    unsubStartDates = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'jadual_meta_shared', 'session_start_dates'), (d) => { if (d.exists()) setSessionStartDates(d.data()); }, (err) => console.error(err));
+                } catch(e) { console.error(e); }
+
+                try {
+                    unsubHidden = onSnapshot(doc(db, 'artifacts', appId, 'public', 'data', 'jadual_meta_shared', 'hidden_semesters'), (d) => { if (d.exists()) setHiddenSemesters(d.data()); }, (err) => console.error(err));
+                } catch(e) { console.error(e); }
+
                 return () => { 
+                    if(unsubStartDates) unsubStartDates();
+                    if(unsubHidden) unsubHidden();
                     if(unsubEv) unsubEv(); 
                     if(unsubLim) unsubLim(); 
                     if(unsubSig) unsubSig(); 
@@ -1038,7 +1348,7 @@
                     if(unsubStartDate) unsubStartDate(); 
                     if(unsubWeekLocks) unsubWeekLocks();
                 };
-            }, [dbReady, isAuthorized, user, academicCycle]);
+            }, [dbReady, isAuthorized, user, academicCycle, academicSession]);
 
             const handleOpenModalInternal = (day, sem, slotIdx, event = null) => {
                 if (weekStatus !== "NORMAL") return;
@@ -1046,7 +1356,7 @@
                 if (isEveningOffSlot(day, slotIdx)) return;
 
                 // Halang Admin jika Minggu telah dikunci oleh Superuser
-                const isCurrentWeekLocked = weekLocks[`${academicCycle}-${selectedWeek}`];
+                const isCurrentWeekLocked = weekLocks[`${metaScope}-${selectedWeek}`];
                 if (userRole === 'admin' && isCurrentWeekLocked) {
                     return; // Halang buka modal jika minggu tersebut dikunci
                 }
@@ -1177,7 +1487,7 @@
                                             {userRole === 'superuser' && (
                                                 <button 
                                                     onClick={async () => {
-                                                        const lockKey = `${academicCycle}-${selectedWeek}`;
+                                                        const lockKey = `${metaScope}-${selectedWeek}`;
                                                         const nextLock = !weekLocks[lockKey];
                                                         setWeekLocks(prev => ({...prev, [lockKey]: nextLock}));
                                                         if (window.TMP_DB) {
@@ -1187,11 +1497,27 @@
                                                             } catch (err) { console.error(err); }
                                                         }
                                                     }} 
-                                                    className={`ml-2 px-2 py-0.5 rounded text-[8px] font-black uppercase flex items-center gap-1 shadow-sm transition-all text-white ${weekLocks[`${academicCycle}-${selectedWeek}`] ? 'bg-purple-600 hover:bg-purple-700' : 'bg-slate-500 hover:bg-slate-600'}`}
+                                                    className={`ml-2 px-2 py-0.5 rounded text-[8px] font-black uppercase flex items-center gap-1 shadow-sm transition-all text-white ${weekLocks[`${metaScope}-${selectedWeek}`] ? 'bg-purple-600 hover:bg-purple-700' : 'bg-slate-500 hover:bg-slate-600'}`}
                                                 >
-                                                    {weekLocks[`${academicCycle}-${selectedWeek}`] ? `🔒 Kunci M${selectedWeek}: ON` : `🔓 Kunci M${selectedWeek}: OFF`}
+                                                    {weekLocks[`${metaScope}-${selectedWeek}`] ? `🔒 Kunci M${selectedWeek}: ON` : `🔓 Kunci M${selectedWeek}: OFF`}
                                                 </button>
                                             )}
+
+                                            {/* SALIN SESI: guna semula slot sesi ini untuk sesi lain (Superuser sahaja) */}
+                                            {userRole === 'superuser' && (
+                                                <button onClick={() => setIsCopyModalOpen(true)} className="ml-2 px-2 py-0.5 bg-cyan-700 text-white rounded text-[8px] font-black uppercase flex items-center gap-1 shadow-sm hover:bg-cyan-800 transition-all">📋 Salin Sesi</button>
+                                            )}
+
+                                            {/* SOROK T1SI / T1SII (Superuser sahaja, Versi A Januari - Jun 2027) */}
+                                            {userRole === 'superuser' && canHideSemesters && HIDEABLE_SEMESTERS.map(sem => (
+                                                <button key={sem} onClick={() => {
+                                                    const next = !hiddenSemesters[sem];
+                                                    setHiddenSemesters(prev => ({ ...prev, [sem]: next }));
+                                                    mergeSharedMeta('hidden_semesters', { [sem]: next });
+                                                }} className={`ml-2 px-2 py-0.5 rounded text-[8px] font-black uppercase flex items-center gap-1 shadow-sm transition-all text-white ${hiddenSemesters[sem] ? 'bg-amber-600 hover:bg-amber-700' : 'bg-slate-500 hover:bg-slate-600'}`}>
+                                                    {hiddenSemesters[sem] ? `🙈 ${sem}: Disorok` : `👁️ ${sem}: Dipapar`}
+                                                </button>
+                                            ))}
                                         </div>
                                     </div>
                                 </div>
@@ -1205,7 +1531,7 @@
                                         <div className="flex items-center gap-1 bg-slate-50 px-2 py-1.5 rounded-xl border border-slate-200 h-[34px]">
                                             <span className="text-[9px] font-black uppercase text-rose-500 mr-1">Cuti HKA/CT:</span>
                                             {visibleDays.map(d => {
-                                                const holKey = `${academicCycle}-${selectedWeek}-${d}`; const isHol = holidays[holKey];
+                                                const holKey = `${metaScope}-${selectedWeek}-${d}`; const isHol = holidays[holKey];
                                                 return (
                                                     <button key={d} onClick={() => {
                                                         const next = !isHol; setHolidays({...holidays, [holKey]: next});
@@ -1220,7 +1546,7 @@
                                         <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 h-[34px]">
                                             <span className="text-[9px] font-black uppercase text-slate-400">Sabtu</span>
                                             <button onClick={() => {
-                                                const satKey = `${academicCycle}-${selectedWeek}`; const next = !currentWeekHasSaturday;
+                                                const satKey = `${metaScope}-${selectedWeek}`; const next = !currentWeekHasSaturday;
                                                 setSaturdayConfigs({...saturdayConfigs, [satKey]: next});
                                                 if(window.TMP_DB) window.TMP_DB.setDoc(window.TMP_DB.doc(window.TMP_DB.db, 'artifacts', window.TMP_DB.appId, 'public', 'data', 'jadual_meta_shared', 'saturday_configs'), {...saturdayConfigs, [satKey]: next}).catch(e=>console.error(e));
                                             }} className={`w-8 h-4 rounded-full relative transition-all ${currentWeekHasSaturday ? 'bg-green-500' : 'bg-slate-300'}`}><div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${currentWeekHasSaturday ? 'left-4' : 'left-0.5'}`}></div></button>
@@ -1232,7 +1558,7 @@
                                         <div className="flex items-center gap-2 bg-slate-50 px-3 py-2 rounded-xl border border-slate-200 h-[34px]">
                                             <span className="text-[9px] font-black uppercase text-slate-400">Ahad</span>
                                             <button onClick={() => {
-                                                const sunKey = `C-${selectedWeek}-Ahad`; const next = !currentWeekHasSunday;
+                                                const sunKey = `${metaScope}-${selectedWeek}-Ahad`; const next = !currentWeekHasSunday;
                                                 setSaturdayConfigs({...saturdayConfigs, [sunKey]: next});
                                                 if(window.TMP_DB) window.TMP_DB.setDoc(window.TMP_DB.doc(window.TMP_DB.db, 'artifacts', window.TMP_DB.appId, 'public', 'data', 'jadual_meta_shared', 'saturday_configs'), {...saturdayConfigs, [sunKey]: next}).catch(e=>console.error(e));
                                             }} className={`w-8 h-4 rounded-full relative transition-all ${currentWeekHasSunday ? 'bg-green-500' : 'bg-slate-300'}`}><div className={`absolute top-0.5 w-3 h-3 bg-white rounded-full transition-all ${currentWeekHasSunday ? 'left-4' : 'left-0.5'}`}></div></button>
@@ -1241,9 +1567,14 @@
 
                                     <div className="flex flex-col gap-1 border-r pr-3 border-slate-100">
                                         <label className="text-[9px] font-black uppercase text-slate-400 leading-none">Sesi</label>
-                                        <select value={academicSession} onChange={e => setAcademicSession(e.target.value)} className="bg-blue-50 text-blue-800 text-[10px] font-black p-1.5 rounded-lg border border-blue-100 outline-none cursor-pointer">
+                                        <div className="flex items-center gap-1">
+                                        <select value={sessionName} onChange={e => setSessionName(e.target.value)} className="bg-blue-50 text-blue-800 text-[10px] font-black p-1.5 rounded-lg border border-blue-100 outline-none cursor-pointer">
                                             {academicCycle === 'A' ? ['Januari - Jun', 'Julai - Disember'].map(o => <option key={o}>{o}</option>) : ['Oktober - Mac', 'April - September'].map(o => <option key={o}>{o}</option>)}
                                         </select>
+                                        <select title="Tahun sesi" value={sessionYear} onChange={e => { const y = parseInt(e.target.value); setYearByCycle(prev => ({ ...prev, [academicCycle]: y })); }} className="bg-blue-50 text-blue-800 text-[10px] font-black p-1.5 rounded-lg border border-blue-100 outline-none cursor-pointer">
+                                            {sessionYears().map(y => <option key={y} value={y}>{y}</option>)}
+                                        </select>
+                                        </div>
                                     </div>
                                     
                                     {userRole !== 'viewer' ? (
@@ -1275,7 +1606,7 @@
                             <div className="w-full bg-slate-50 p-1.5 rounded-2xl border-2 border-slate-200 overflow-hidden no-print">
                                 <div className="week-scrollbar flex gap-2 overflow-x-auto pb-1 px-1">
                                     {Array.from({length: 26}, (_, i) => i + 1).map(w => {
-                                        const isWkLocked = weekLocks[`${academicCycle}-${w}`];
+                                        const isWkLocked = weekLocks[`${metaScope}-${w}`];
                                         return (
                                             <button key={w} onClick={() => setSelectedWeek(w)} className={`shrink-0 min-w-[42px] py-1.5 rounded-xl font-black text-xs transition-all flex items-center justify-center gap-1 ${selectedWeek === w ? 'bg-blue-600 text-white shadow-md' : 'bg-white text-slate-400 hover:bg-slate-100'}`}>
                                                 M{w} {isWkLocked && <span className="text-[10px]">🔒</span>}
@@ -1342,7 +1673,7 @@
                         </div>
 
                         {/* Pengaktifan skrol native pelayar web sahaja */}
-                        <div ref={tableContainerRef} className="freeze-container table-to-scroll">
+                        <div ref={tableContainerRef} className={`freeze-container table-to-scroll ${academicCycle === 'C' ? 'min-w-[1804px]' : 'min-w-[1504px]'} print:min-w-0`}>
                             <div>
                                 <table className={`w-full border-collapse table-fixed ${academicCycle === 'C' ? 'min-w-[1800px]' : 'min-w-[1500px]'} print:min-w-full text-black`}>
                                     <colgroup>
@@ -1388,7 +1719,7 @@
                                                             if (skips.includes(slotIdx)) return null;
                                                             const key = `${academicSession}-${selectedWeek}-${day}-${sem}-${slotIdx}`;
                                                             const ev = events[key];
-                                                            const isHoliday = holidays[`${academicCycle}-${selectedWeek}-${day}`];
+                                                            const isHoliday = holidays[`${metaScope}-${selectedWeek}-${day}`];
                                                             
                                                             if (isHoliday) {
                                                                 if (sIdx === 0) return (<td key={slotIdx} rowSpan={vSems.length} className="bg-rose-50/60 border border-black p-2 text-center align-middle"> <span className="text-[10px] font-black uppercase vertical-text tracking-[0.4em] text-rose-500 opacity-80">CUTI (HKA / CT)</span> </td>);
@@ -1942,6 +2273,19 @@
                                 </div>
                             </div>
                         </div>
+                    )}
+
+                    {/* MODAL SALIN SESI (Superuser Only) */}
+                    {isCopyModalOpen && userRole === 'superuser' && (
+                        <CopySessionModal
+                            cycle={academicCycle}
+                            currentName={sessionName}
+                            currentYear={sessionYear}
+                            hiddenSemesters={hiddenSemesters}
+                            saturdayConfigs={saturdayConfigs}
+                            onClose={() => setIsCopyModalOpen(false)}
+                            onView={(name, year) => { setSessionName(name); setYearByCycle(prev => ({ ...prev, [academicCycle]: year })); setIsCopyModalOpen(false); }}
+                        />
                     )}
 
                     {/* MODAL SET AGIHAN (Superuser Only) */}
