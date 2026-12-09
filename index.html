@@ -578,6 +578,10 @@
             const isSrcHoliday = (w, d, sm) => holidays[`${srcScope}-${w}-${d}`] === true || (srcHoliday[dayKey(w, d, sm)] && !srcDays[dayKey(w, d, sm)]);
             const isDstHoliday = (w, d, sm) => holidays[`${dstScope}-${w}-${d}`] === true || (dstTextHoliday[dayKey(w, d, sm)] && !dstHasClass[dayKey(w, d, sm)]);
 
+            // Kunci yang dibuat superuser DALAM sesi baharu dikekalkan apabila slot disusun semula
+            const lockedSources = {};
+            oldCopies.forEach(t => { if (t.ev.copySource && t.ev.lockedBySuperuser) lockedSources[t.ev.copySource] = true; });
+
             const writes = [], weekendFlags = {};
             let skipped = 0, overflow = 0, shifted = 0;
 
@@ -609,6 +613,7 @@
                     const put = (it, start, size) => {
                         const ev = { ...it.ev, duration: size };
                         const data = makeFreshSlot({ ...it, day: dst.day, slot: start, ev }, cycle, dstKey, dst.w, it.origin);
+                        data.lockedBySuperuser = !!lockedSources[it.origin];
                         for (let i = start; i < start + size; i++) taken[cell(dst.w, dst.day, sem, i)] = data;
                         if (weekend.includes(dst.day)) weekendFlags[weekendKey(dstScope, dst.w, dst.day)] = true;
                         if (it.homeWeek !== dst.w || it.homeDay !== dst.day) shifted++;
@@ -655,7 +660,7 @@
             writes.forEach(w => { keep[w.key] = true; });
             const changed = writes.filter(w => {
                 const o = oldById[w.key];
-                return !(o && o.copySource === w.data.copySource && o.courseCode === w.data.courseCode && o.type === w.data.type && o.duration === w.data.duration && o.topic === w.data.topic && !o.lockedBySuperuser && !o.lastUpdate);
+                return !(o && o.copySource === w.data.copySource && o.courseCode === w.data.courseCode && o.type === w.data.type && o.duration === w.data.duration && o.topic === w.data.topic && !!o.lockedBySuperuser === w.data.lockedBySuperuser && !o.lastUpdate);
             });
             const removals = oldCopies.filter(t => !keep[t.id]);
             const stuck = kept.filter(t => inScope(t) && t.ev.copySource && isDstHoliday(t.week, t.day, t.sem)).length;
@@ -881,6 +886,9 @@
                 lockedBySuperuser: false // Penanda Slot Terkunci
             });
             const [modalError, setModalError] = useState("");
+            const [bulkLockBusy, setBulkLockBusy] = useState(false);
+            const [bulkLockStatus, setBulkLockStatus] = useState(null);
+            const [bulkLockSkipCA, setBulkLockSkipCA] = useState(false);
 
             const tableContainerRef = useRef(null);
             const tableElementRef = useRef(null);
@@ -1138,6 +1146,33 @@
                         console.error("Firebase Gagal Menyimpan:", error);
                     }
                 }
+            };
+
+            // KUNCI / BUKA KUNCI SEMUA SLOT SALINAN bagi versi dan sesi yang sedang dibuka (Superuser sahaja)
+            const copiedSlots = Object.entries(events).filter(([key, ev]) => ev && key.startsWith(`${academicSession}-`) && (ev.copySource || ev.copiedFromSession) && !(bulkLockSkipCA && ev.type === 'CA'));
+            const handleBulkLock = async (lock) => {
+                if (userRole !== 'superuser' || bulkLockBusy || !window.TMP_DB) return;
+                const targets = copiedSlots.filter(([, ev]) => !!ev.lockedBySuperuser !== lock).map(([key]) => key);
+                if (targets.length === 0) return;
+                if (!window.confirm(`${lock ? 'Kunci' : 'Buka kunci'} ${targets.length} slot salinan dalam Versi ${academicCycle}, ${currentSessionAcademic} (semua minggu dan semester)?`)) return;
+                setBulkLockBusy(true);
+                setBulkLockStatus(null);
+                try {
+                    const col = cycleCollection(academicCycle);
+                    for (let i = 0; i < targets.length; i += 400) {
+                        const batch = window.TMP_DB.db.batch();
+                        targets.slice(i, i + 400).forEach(key => batch.update(col.doc(key), { lockedBySuperuser: lock }));
+                        await batch.commit();
+                    }
+                    // Selaraskan borang yang sedang dibuka supaya "Simpan Rekod" tidak membatalkan perubahan ini
+                    const openKey = `${academicSession}-${selectedWeek}-${formData.day}-${formData.semester}-${formData.timeSlotIndex}`;
+                    if (targets.includes(openKey)) setFormData(prev => ({ ...prev, lockedBySuperuser: lock }));
+                    setBulkLockStatus({ ok: true, text: `Selesai: ${targets.length} slot ${lock ? 'dikunci' : 'dibuka kuncinya'}.` });
+                } catch (err) {
+                    console.error("Gagal mengunci slot salinan:", err);
+                    setBulkLockStatus({ ok: false, text: 'Tidak semua slot berjaya dikemas kini. Semak sambungan internet dan tekan sekali lagi.' });
+                }
+                setBulkLockBusy(false);
             };
 
             const handleDelete = async (e) => {
@@ -1484,6 +1519,7 @@
                 if (!canEdit) return;
 
                 setModalError(""); 
+                setBulkLockStatus(null);
                 if (event) {
                     setFormData({ 
                         ...event, 
@@ -2179,6 +2215,27 @@
                                             </div>
                                         )}
 
+                                        {/* Kunci semua slot salinan sekaligus (Superuser sahaja) */}
+                                        {userRole === 'superuser' && (() => {
+                                            const toLock = copiedSlots.filter(([, ev]) => !ev.lockedBySuperuser).length;
+                                            const toUnlock = copiedSlots.length - toLock;
+                                            return (
+                                                <div className="bg-purple-50 p-4 rounded-2xl border-2 border-purple-200 space-y-3 shadow-sm">
+                                                    <p className="text-[11px] font-black text-purple-900 uppercase">Slot salinan sesi lepas: {copiedSlots.length} ({toUnlock} dikunci)</p>
+                                                    <div className="flex gap-2">
+                                                        <button type="button" disabled={bulkLockBusy || toLock === 0} onClick={() => handleBulkLock(true)} className="flex-[2] py-3 bg-purple-600 hover:bg-purple-700 text-white rounded-2xl text-[11px] font-black uppercase transition-all disabled:opacity-40 disabled:cursor-not-allowed">{bulkLockBusy ? 'Sila tunggu...' : '🔒 Kunci Semua Slot Salinan'}</button>
+                                                        <button type="button" disabled={bulkLockBusy || toUnlock === 0} onClick={() => handleBulkLock(false)} className="flex-1 py-3 bg-white text-purple-700 border-2 border-purple-200 rounded-2xl text-[11px] font-black uppercase transition-all disabled:opacity-40 disabled:cursor-not-allowed">🔓 Buka Semua</button>
+                                                    </div>
+                                                    <label className="flex items-center gap-2 text-[11px] font-bold text-purple-900 cursor-pointer">
+                                                        <input type="checkbox" checked={bulkLockSkipCA} onChange={(e) => setBulkLockSkipCA(e.target.checked)} className="w-4 h-4 accent-purple-600" />
+                                                        Kecualikan slot CA
+                                                    </label>
+                                                    {copiedSlots.length === 0 && <p className="text-[11px] font-bold text-slate-500">Tiada slot salinan dalam sesi ini.</p>}
+                                                    {bulkLockStatus && <p role="status" className={`text-[11px] font-black ${bulkLockStatus.ok ? 'text-emerald-700' : 'text-red-700'}`}>{bulkLockStatus.text}</p>}
+                                                </div>
+                                            );
+                                        })()}
+
                                         <div className="grid grid-cols-2 gap-6">
                                             <div className="space-y-1">
                                                 <label className="text-[11px] font-black text-slate-400 uppercase">Kod Kursus</label>
@@ -2438,3 +2495,4 @@
     </script>
 </body>
 </html>
+     
