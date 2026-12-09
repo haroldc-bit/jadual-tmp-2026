@@ -1042,8 +1042,7 @@
                     if (editingEvent && editingEvent.courseCode === finalCode) {
                         currentCount -= (parseInt(editingEvent.duration) || 1); 
                     }
-                    // Jika SU lock, kekalkan duration sedia ada untuk penilaian had agihan
-                    const newDuration = isSlotSuperuserLocked && editingEvent ? parseInt(editingEvent.duration) : (parseInt(formData.duration) || 1);
+                    const newDuration = parseInt(formData.duration) || 1;
                     const limit = courseLimits[finalCode] || 999;
                     
                     const isExceedingLimit = (currentCount + newDuration) > limit;
@@ -1065,7 +1064,7 @@
                         const exStart = parseInt(ev.timeSlotIndex);
                         const exEnd = exStart + parseInt(ev.duration) - 1;
                         const newStart = parseInt(formData.timeSlotIndex);
-                        const effectiveDuration = isSlotSuperuserLocked && editingEvent ? parseInt(editingEvent.duration) : parseInt(formData.duration);
+                        const effectiveDuration = parseInt(formData.duration);
                         const newEnd = newStart + effectiveDuration - 1;
 
                         return (newStart <= exEnd && newEnd >= exStart);
@@ -1077,12 +1076,26 @@
                     }
                 }
                 
+                // Admin boleh menukar bilangan slot, tetapi tidak boleh menutup slot lain yang dikunci oleh Superuser
+                if (userRole === 'admin') {
+                    const startIdx = parseInt(formData.timeSlotIndex);
+                    const oldCovered = editingEvent ? coveredSlots(academicCycle, formData.day, startIdx, editingEvent.duration) : [startIdx];
+                    const hitsLocked = coveredSlots(academicCycle, formData.day, startIdx, formData.duration).some(i => {
+                        const other = events[`${academicSession}-${selectedWeek}-${formData.day}-${formData.semester}-${i}`];
+                        return !oldCovered.includes(i) && other && other.lockedBySuperuser;
+                    });
+                    if (hitsLocked) {
+                        setModalError("Bilangan slot ini akan menutup slot lain yang dikunci oleh Superuser. Sila kurangkan bilangan slot.");
+                        return;
+                    }
+                }
+
                 const key = `${academicSession}-${selectedWeek}-${formData.day}-${formData.semester}-${formData.timeSlotIndex}`;
                 const currentUserSavedName = safeStorage.getItem('tmp_user_name') || 'Admin / Pengajar';
                 
                 // MENGUNCI MEDAN TERAS UNTUK ADMIN JIKA SLOT DIMILIKI OLEH SUPERUSER
                 const finalCodeToSave = isSlotSuperuserLocked && editingEvent ? editingEvent.courseCode : (finalCode || '');
-                const finalDurationToSave = isSlotSuperuserLocked && editingEvent ? parseInt(editingEvent.duration) : (parseInt(formData.duration) || 1);
+                const finalDurationToSave = parseInt(formData.duration) || 1;
 
                 const dataToSave = {
                     id: formData.id || Math.random().toString(36).substr(2, 9),
@@ -2140,7 +2153,7 @@
                                         {/* Amaran khas kepada Pengajar jika Slot ini dilindungi Superuser */}
                                         {isSlotSuperuserLocked && (
                                             <div className="bg-yellow-50 p-4 rounded-2xl border-2 border-yellow-200 text-yellow-800 text-xs font-bold flex items-center gap-3">
-                                                <span>🔒</span> Slot ini dilindungi oleh Superuser. Anda bebas mengedit Tajuk, Sesi, dan Pengajar. Kod Kursus dan Padam Slot tidak dibenarkan.
+                                                <span>🔒</span> Slot ini dilindungi oleh Superuser. Anda bebas mengedit Bilangan Slot, Tajuk, Sesi, dan Pengajar. Kod Kursus dan Padam Slot tidak dibenarkan.
                                             </div>
                                         )}
 
@@ -2185,10 +2198,9 @@
                                             <div className="space-y-1">
                                                 <label className="text-[11px] font-black text-slate-400 uppercase">Bilangan Slot</label>
                                                 <select 
-                                                    className={`w-full p-4 bg-slate-50 border-2 rounded-2xl font-black text-sm text-black ${isSlotSuperuserLocked ? 'opacity-50 cursor-not-allowed' : ''}`} 
+                                                    className="w-full p-4 bg-slate-50 border-2 rounded-2xl font-black text-sm text-black" 
                                                     value={formData.duration} 
                                                     onChange={(e) => setFormData({...formData, duration: parseInt(e.target.value)})}
-                                                    disabled={isSlotSuperuserLocked}
                                                 >
                                                     {[1,2,3,4].map(n => <option key={n} value={n}>{n} Slot</option>)}
                                                 </select>
